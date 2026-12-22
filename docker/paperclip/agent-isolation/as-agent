@@ -1,0 +1,151 @@
+#!/bin/bash
+# Run a command as the isolated `agent` user, without platform secrets.
+#
+# Paperclip starts agents (claude, codex, opencode), their git and preview services as its own child
+# processes and passes them its whole environment, including the login signing key, the agent
+# signing key and the database password. This wrapper:
+#   1) strips platform secrets from the environment;
+#   2) gives the agent user access to the temporary folders the server prepared for the run;
+#   3) runs the command as agent (sudo) and kills it if the parent dies (pdeathsig).
+# The agent works in its own home and sees no encryption keys, backups or server environment.
+set -u
+
+if [[ "$(id -un)" == agent ]]; then
+  exec "$@"
+fi
+
+# 1. Platform secrets never reach an agent. Matched by pattern so that new keys do not leak either.
+while IFS= read -r name; do
+  case "$name" in
+    BETTER_AUTH_*|*JWT_SECRET*|*SIGNING_SECRET*|*SIGNING_KEY*|DATABASE_URL|DATABASE_*|POSTGRES_*|PG*PASS*|PAPERCLIP_SECRETS_*|*MASTER_KEY*|PAPERCLIP_AUTH_*|PAPERCLIP_BOARD_*)
+      unset "$name" ;;
+  esac
+done < <(compgen -e)
+# A Claude agent on the subscription never falls back to a paid key: Claude Code prefers ANTHROPIC_API_KEY to the
+# subscription token, so with both present every run would be billed per token.
+if [[ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]]; then
+  unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
+fi
+
+# 2. The server creates run folders (skills, configs, MCP) with owner-only permissions.
+#    Open to the agent user only those passed to this command, and only under /tmp.
+#    The server (node) keeps the right to delete whatever the agent creates there: Paperclip cleans these
+#    folders after the run. Without u:node and g:: in the default ACL, nested agent folders get group::r-x,
+#    the cleanup fails with EACCES, and the run is marked as failed.
+grant() {
+  local top="$1" acl="u:agent:rwX,u:node:rwX,g::rwX"
+  [[ -O "$top" ]] || return 0
+  setfacl -R -m "$acl" "$top" 2>/dev/null || true
+  [[ -d "$top" ]] && setfacl -R -d -m "$acl" "$top" 2>/dev/null || true
+}
+declare -A seen=()
+while IFS= read -r p; do
+  rel="${p#/tmp/}"; top="/tmp/${rel%%/*}"
+  [[ -n "${seen[$top]:-}" ]] && continue
+  seen[$top]=1
+  grant "$top"
+done < <(printf '%s\n' "$@" "$(env)" | grep -oE '/tmp/paperclip-[^ :,"'"'"'=]+' | sort -u)
+
+# The same for Claude's run folder (MCP config and more): Paperclip creates it inside the agent's data with
+# server-only permissions. Open only this run's folder, and grant passage (x) on the path leading to it.
+C=/paperclip/instances/default/companies
+while IFS= read -r run; do
+  [[ -n "${seen[$run]:-}" ]] && continue
+  seen[$run]=1
+  d="$run"
+  while d="$(dirname "$d")"; [[ "$d" == "$C"/* ]]; do
+    [[ -O "$d" ]] && setfacl -m u:agent:x "$d" 2>/dev/null || true
+  done
+  grant "$run"
+done < <(printf '%s\n' "$@" "$(env)" | grep -oE "$C/[0-9a-f-]+/agents/[0-9a-f-]+/[a-z-]+-runtime/runs/[0-9a-f-]+" | sort -u)
+
+# Codex: Paperclip prepares a Codex home (config, skill links, a link to the shared ChatGPT sign-in) with server-only
+# permissions and passes it in CODEX_HOME. Open this home to the agent, with passage on the path to it, and the sign-in
+# file itself: Codex reads it and rewrites it in place when the token is refreshed.
+# The sign-in is open only while Codex runs are active: each run registers its pid, and the last one to finish
+# closes it again, so other agents (OpenCode, Claude) never read the ChatGPT token.
+CODEX_AUTH=/paperclip/.codex/auth.json CODEX_RUNS=/paperclip/.codex/.runs codex_run=
+codex_signin() { # open | close
+  [[ -O "$CODEX_AUTH" ]] || return 0
+  (
+    flock 9
+    mkdir -p "$CODEX_RUNS"
+    if [[ "$1" == open ]]; then
+      : >"$CODEX_RUNS/$$"
+      setfacl -m u:agent:x /paperclip/.codex 2>/dev/null || true
+      setfacl -m u:agent:rw "$CODEX_AUTH" 2>/dev/null || true
+    else
+      rm -f "$CODEX_RUNS/$$"
+      for f in "$CODEX_RUNS"/*; do [[ -e "$f" ]] && ! kill -0 "${f##*/}" 2>/dev/null && rm -f "$f"; done
+      if [[ -z "$(ls -A "$CODEX_RUNS")" ]]; then
+        setfacl -x u:agent "$CODEX_AUTH" 2>/dev/null || true
+        setfacl -x u:agent /paperclip/.codex 2>/dev/null || true
+      fi
+    fi
+  ) 9>/paperclip/.codex/.runs.lock
+}
+if [[ "$(basename "${1:-}")" == codex && -n "${CODEX_HOME:-}" && "$CODEX_HOME" == "$C"/* && -d "$CODEX_HOME" ]]; then
+  d="$CODEX_HOME"
+  while d="$(dirname "$d")"; [[ "$d" == "$C"/* ]]; do
+    [[ -O "$d" ]] && setfacl -m u:agent:x "$d" 2>/dev/null || true
+  done
+  grant "$CODEX_HOME"
+  seen[$CODEX_HOME]=1
+  # shellcheck disable=SC2034 # read after the run (codex_signin close); ShellCheck 0.12 does not see that use
+  codex_run=1
+  codex_signin open
+fi
+
+# Company skills (devai-*): Paperclip keeps them in server-only folders and links them into the run cache.
+# Without read access Claude silently sees none of the company skills ("Unknown skill").
+# Read-only: agents cannot change skills. Done on every run so that new skills and files open too.
+case "$(basename "${1:-}")" in
+  claude|codex|opencode)
+    for d in /paperclip/instances/default/skills/*/[!._]*/; do
+      case "$d" in */__*) continue ;; esac
+      [[ -O "$d" ]] && setfacl -R -m u:agent:rX "$d" 2>/dev/null || true
+    done ;;
+esac
+
+# 3. A home and npm cache of its own: the /paperclip root (Paperclip code, its npm cache) does not belong to the agent.
+export HOME=/paperclip/.agent-home
+export npm_config_cache=/paperclip/.agent-home/.npm
+export XDG_CACHE_HOME=/paperclip/.agent-home/.cache
+
+# 4. Run. Not exec: after the command exits, give the server the right to delete everything the agent created
+#    in the run folders. Tools (Chrome, Lighthouse, npm…) create 0700 folders that ACLs do not override; without
+#    this the Paperclip cleanup fails with EACCES and marks a successful run as failed.
+sudo -n -E -C 255 -u agent -- /usr/bin/setpriv --pdeathsig KILL -- "$@" <&0 &
+pid=$!
+# Stop: sudo runs as root, so this user cannot signal it; the agent's own processes are signalled as agent instead.
+# A process that ignores the signal (busy in a request, its own handler) is killed after 3 s, so a stop takes effect
+# at once and not only after Paperclip's grace period.
+descendants() { # pid → all descendant pids
+  local p c
+  for p in "$@"; do
+    for c in $(grep -l "^PPid:[[:space:]]*$p\$" /proc/[0-9]*/status 2>/dev/null | cut -d/ -f3); do echo "$c"; descendants "$c"; done
+  done
+}
+stop_agent() {
+  local kids; kids="$(descendants "$pid")"
+  [ -n "$kids" ] || return 0
+  # shellcheck disable=SC2086 # a list of pids
+  sudo -n -u agent -- /bin/sh -c 'kill -TERM "$@"' sh $kids 2>/dev/null || true
+  (
+    sleep 3
+    kids="$(descendants "$pid")"
+    # shellcheck disable=SC2086
+    [ -z "$kids" ] || sudo -n -u agent -- /bin/sh -c 'kill -KILL "$@"' sh $kids 2>/dev/null || true
+  ) &
+}
+trap stop_agent TERM INT HUP
+wait "$pid"; rc=$?
+# A stop interrupts wait while the agent is still finishing: wait again. Not kill -0: sudo belongs to root, and
+# signalling it is refused even while it runs.
+while [ -e "/proc/$pid" ]; do wait "$pid"; rc=$?; done
+trap - TERM INT HUP
+[[ -z "$codex_run" ]] || codex_signin close
+for top in "${!seen[@]}"; do
+  sudo -n -u agent -- chmod -R u+rwX,g+rwX "$top" 2>/dev/null || true
+done
+exit "$rc"

@@ -1,0 +1,178 @@
+# DevAI stack: Postgres + Paperclip + DevAI Console + Caddy.
+# Do not run compose by hand: `devai-local` applies the firewall first and passes the secret paths.
+#
+# Security:
+#  - agents run inside the paperclip container as an isolated user without platform secrets (as-agent);
+#  - the stack network (br-devai) reaches only the internet: the host, the local network and host
+#    services are closed by firewall.sh, which runs before Docker starts;
+#  - ports are published on 127.0.0.1 only, so nothing on the local network can reach Console;
+#  - secrets live in $DEVAI_HOME/secrets (0700) and reach the containers as environment variables;
+#    as-agent strips them from the agents' environment.
+#
+# Addresses (this machine only; the ports are DEVAI_PORT, DEVAI_ADMIN_PORT, DEVAI_PREVIEW_PORTS from config.env):
+#   http://localhost:8420         Console
+#   http://127.0.0.1:8420         agent artifacts (a different host, so Console login cookies never reach them)
+#   http://localhost:8430         stock Paperclip panel
+#   http://127.0.0.1:4101-4110    project previews (shared preview password)
+
+name: devai
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
+networks:
+  devai:
+    driver: bridge
+    driver_opts:
+      # The firewall recognizes stack traffic by this bridge name.
+      com.docker.network.bridge.name: br-devai
+    ipam:
+      config:
+        - subnet: ${DEVAI_SUBNET:-172.30.42.0/24}
+
+volumes:
+  pgdata:
+  paperclip-data:
+  console-data:
+  console-triggers:
+  console-catalog:
+  console-previews:
+  caddy-data:
+  caddy-auth:
+
+services:
+  db:
+    image: postgres:17-alpine@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24
+    container_name: devai-db
+    restart: unless-stopped
+    env_file: ["${DEVAI_SECRETS:?}/secrets.env"]
+    environment:
+      POSTGRES_USER: paperclip
+      POSTGRES_DB: paperclip
+      TZ: ${DEVAI_TZ:-UTC}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [devai]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U paperclip -d paperclip"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    mem_limit: 1g
+    logging: *logging
+
+  paperclip:
+    # Base image (docker/paperclip: browser, agent tools, isolation) plus the agent commands from server/*.mjs.
+    image: devai/paperclip-local:latest
+    build:
+      context: ../server
+      dockerfile: ../local/paperclip.Dockerfile
+      args:
+        BASE: devai/paperclip:2026.1012.0-pw1.64.1-iso7
+    container_name: devai-paperclip
+    restart: unless-stopped
+    env_file:
+      - "${DEVAI_SECRETS:?}/secrets.env"
+      - "${DEVAI_SECRETS:?}/providers.env"
+    environment:
+      PAPERCLIP_DEPLOYMENT_MODE: authenticated
+      PAPERCLIP_DEPLOYMENT_EXPOSURE: private
+      PAPERCLIP_PUBLIC_URL: http://localhost:${DEVAI_ADMIN_PORT:-8430}
+      # The panel is served through Caddy on another port; without this its sign-in is refused as a foreign origin.
+      BETTER_AUTH_TRUSTED_ORIGINS: http://localhost:${DEVAI_ADMIN_PORT:-8430}
+      PAPERCLIP_ALLOWED_HOSTNAMES: paperclip,localhost
+      # Open only while `devai-local setup` creates the admin account.
+      PAPERCLIP_AUTH_DISABLE_SIGN_UP: ${DEVAI_SIGN_UP_DISABLED:-true}
+      PAPERCLIP_TELEMETRY_DISABLED: "1"
+      TZ: ${DEVAI_TZ:-UTC}
+    volumes:
+      - paperclip-data:/paperclip
+    networks: [devai]
+    depends_on:
+      db:
+        condition: service_healthy
+    pids_limit: 2048
+    stop_grace_period: 90s
+    mem_limit: 6g
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3100/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+    logging: *logging
+
+  console:
+    image: devai/console-local:latest
+    build:
+      context: ../console
+    container_name: devai-console
+    restart: unless-stopped
+    # The user's private group on Linux, for read access to the backups (devai-local sets DEVAI_GID).
+    group_add: ["${DEVAI_GID:-1000}"]
+    env_file: ["${DEVAI_SECRETS:?}/console.env"]
+    environment:
+      PAPERCLIP_URL: http://paperclip:3100
+      CONSOLE_PUBLIC_ORIGIN: http://localhost:${DEVAI_PORT:-8420}
+      CONSOLE_ART_ORIGIN: http://127.0.0.1:${DEVAI_PORT:-8420}
+      # Plain http on loopback only: the Secure cookie flag protects nothing here, and Safari refuses to log in with it.
+      CONSOLE_INSECURE_COOKIES: "1"
+      CONSOLE_PREVIEW_URL: "http://127.0.0.1:{port}"
+      CONSOLE_PREVIEW_PORTS: ${DEVAI_PREVIEW_PORTS:-4101-4110}
+      CONSOLE_ADMIN_URL: http://localhost:${DEVAI_ADMIN_PORT:-8430}
+      TZ: ${DEVAI_TZ:-UTC}
+    volumes:
+      - console-data:/data
+      - console-triggers:/triggers
+      - console-catalog:/catalog
+      - console-previews:/previews
+      - type: bind
+        source: ${DEVAI_HOME:?}/backups
+        target: /backups
+        read_only: true
+      # Memory of Claude agents (the Memory tab: view and delete), a part of the Paperclip volume.
+      - type: volume
+        source: paperclip-data
+        target: /agent-memory/claude
+        volume:
+          subpath: .agent-home/.claude/projects
+    networks: [devai]
+    depends_on:
+      paperclip:
+        condition: service_healthy
+    # Host 127.0.0.1 is the artifact origin here, so the health check uses localhost.
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    mem_limit: 512m
+    logging: *logging
+
+  caddy:
+    # The Caddyfile is baked into the image (local/caddy.Dockerfile), so Docker needs no access to the repository.
+    image: devai/caddy-local:latest
+    build:
+      context: .
+      dockerfile: caddy.Dockerfile
+    container_name: devai-caddy
+    restart: unless-stopped
+    # The same port inside and outside: Caddy matches sites by host and port, and preview URLs carry the port.
+    environment:
+      DEVAI_PORT: ${DEVAI_PORT:-8420}
+      DEVAI_ADMIN_PORT: ${DEVAI_ADMIN_PORT:-8430}
+    ports:
+      - "127.0.0.1:${DEVAI_PORT:-8420}:${DEVAI_PORT:-8420}"
+      - "127.0.0.1:${DEVAI_ADMIN_PORT:-8430}:${DEVAI_ADMIN_PORT:-8430}"
+      - "127.0.0.1:${DEVAI_PREVIEW_PORTS:-4101-4110}:${DEVAI_PREVIEW_PORTS:-4101-4110}"
+    volumes:
+      - caddy-data:/data
+      - caddy-auth:/etc/caddy/auth
+      - console-previews:/etc/caddy/previews:ro
+    networks: [devai]
+    depends_on: [console]
+    logging: *logging

@@ -1,0 +1,43 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { Paperclip } from "../src/paperclip.js";
+import { claudeDir, Memory } from "../src/memory.js";
+
+test("agent memory: notes, delete with index update, foreign folders closed, forget", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mem-"));
+  const own = claudeDir("/paperclip/instances/default/workspaces/ceo1");
+  assert.equal(own, "-paperclip-instances-default-workspaces-ceo1");
+  const proj = claudeDir("/paperclip/workspaces/shop");
+  for (const d of [own, proj]) mkdirSync(join(root, d, "memory"), { recursive: true });
+  writeFileSync(join(root, own, "memory", "board-style.md"), "---\nname: board-style\ndescription: \"keep it simple\"\nmetadata:\n  type: feedback\n  modified: 2026-10-20T11:13:45Z\n---\ntext");
+  writeFileSync(join(root, own, "memory", "MEMORY.md"), "- [Style](board-style.md) — keep it simple\n- [Other](other.md) — x\n");
+  writeFileSync(join(root, proj, "memory", "shop-facts.md"), "---\nname: shop-facts\n---\nfacts");
+  writeFileSync(join(root, own, "s1.jsonl"), "{}\n");
+  mkdirSync(join(root, "-paperclip-workspaces-secret", "memory"), { recursive: true });
+  const calls: string[] = [];
+  const pc = new Paperclip("http://x.invalid", () => "k");
+  (pc as unknown as { json: Paperclip["json"] }).json = (async (m: string, p: string) => {
+    calls.push(`${m} ${p}`);
+    if (p === "/agents/ceo1") return { id: "ceo1", name: "CEO", adapterType: "claude_local" };
+    if (p === "/companies/c1/projects") return [{ id: "p1", name: "Shop" }];
+    if (p === "/projects/p1/workspaces") return [{ cwd: "/paperclip/workspaces/shop" }];
+    return {};
+  }) as Paperclip["json"];
+  const m = new Memory({ root, paperclip: pc, companyId: async () => "c1" });
+  const ov = await m.overview("ceo1");
+  assert.deepEqual(ov.notes.map((n) => [n.file, n.type]).sort(), [["board-style.md", "feedback"], ["shop-facts.md", ""]]);
+  assert.equal(ov.notes.find((n) => n.file === "board-style.md")!.description, "keep it simple");
+  assert.equal(ov.transcripts!.count, 1);
+  await assert.rejects(m.read("ceo1", "-paperclip-workspaces-secret", "x.md"), /does not belong/);
+  await assert.rejects(m.read("ceo1", own, "../../etc.md"), /invalid name/);
+  await m.removeNote("ceo1", own, "board-style.md");
+  assert.ok(!existsSync(join(root, own, "memory", "board-style.md")));
+  assert.equal(readFileSync(join(root, own, "memory", "MEMORY.md"), "utf8"), "- [Other](other.md) — x\n");
+  const r = await m.forget("ceo1", { transcripts: true, sessions: true });
+  assert.ok(!existsSync(join(root, own, "s1.jsonl")));
+  assert.ok(calls.includes("POST /agents/ceo1/runtime-state/reset-session"));
+  assert.equal(r.done.length, 2);
+});

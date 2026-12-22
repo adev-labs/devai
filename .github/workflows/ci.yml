@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  console:
+    name: Console (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [22, 24]
+    defaults:
+      run:
+        working-directory: console
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: npm audit --omit=dev --audit-level=high
+
+  scripts:
+    name: Scripts and configuration
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: shellcheck -S warning local/devai-local local/firewall.sh local/cleanup-inside.sh docker/paperclip/agent-isolation/entrypoint.sh docker/paperclip/agent-isolation/as-agent
+      - name: Python
+        run: python3 -m py_compile company/sync.py local/model-catalog.py
+      - name: Agent commands and bootstrap
+        run: for f in server/*.mjs local/bootstrap.mjs; do node --check "$f"; done
+      - name: Company definition
+        run: python3 -c "import json; json.load(open('company/company.json'))"
+      - name: Compose file
+        run: |
+          export DEVAI_SECRETS="$RUNNER_TEMP/secrets" DEVAI_HOME="$RUNNER_TEMP/home"
+          mkdir -p "$DEVAI_SECRETS" "$DEVAI_HOME/backups"
+          touch "$DEVAI_SECRETS"/{secrets,providers,console}.env
+          docker compose -f local/docker-compose.yml config --quiet
+
+  image:
+    name: Console image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t devai/console:ci console

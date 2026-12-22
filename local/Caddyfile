@@ -1,0 +1,35 @@
+# Plain http on loopback only (ports are published on 127.0.0.1), so no certificates are needed.
+{
+	auto_https off
+	servers {
+		protocols h1 h2c
+	}
+}
+
+# Console and artifacts share a port but use different hosts: localhost is Console (where the login cookie lives),
+# 127.0.0.1 serves artifacts (agent-written code; Console cookies are never sent there). Console tells them apart by Host.
+http://localhost:{$DEVAI_PORT:8420}, http://127.0.0.1:{$DEVAI_PORT:8420} {
+	encode zstd gzip
+	reverse_proxy console:3000 {
+		flush_interval -1
+	}
+}
+
+# Stock Paperclip panel, for rare administrative tasks.
+http://localhost:{$DEVAI_ADMIN_PORT:8430} {
+	encode zstd gzip
+	reverse_proxy paperclip:3100
+}
+
+# Project previews: http://127.0.0.1:<port> → the project's service in the paperclip container. Console writes the
+# routes (agent: devai preview ensure). Access uses the shared preview password (devai-local preview-password).
+# Each route is bound to host 127.0.0.1 by its site address, so http://localhost:<port> matches nothing and gets an
+# empty Caddy response. This matters: on localhost the browser would send the Console login cookie to preview code
+# written by agents, because cookies are scoped to the host, not the port.
+(preview) {
+	import /etc/caddy/auth/preview-auth.caddy
+	encode zstd gzip
+	reverse_proxy {args[0]}
+}
+
+import /etc/caddy/previews/*.caddy

@@ -1,0 +1,1261 @@
+#!/bin/bash
+# DevAI host control: sets up, starts and maintains the local stack (macOS via Colima, Linux, WSL2).
+#
+#   devai-local setup            first run: secrets, admin account, company, agents; then opens Console
+#   devai-local [up]             start the stack (firewall first) and open Console
+#   devai-local open             open Console in the browser
+#   devai-local down             stop the containers (and the Colima VM on macOS); data is kept
+#   devai-local status           what is running, firewall, last backup
+#   devai-local logs [service]   logs (paperclip | console | db | caddy)
+#   devai-local backup           backup to $DEVAI_HOME/backups (on demand only)
+#   devai-local restore <archive> [--offline] [--yes]
+#                                restore from a backup; --offline starts the copy without internet
+#   devai-local online           leave --offline mode
+#   devai-local sync [--dry-run|--force|--push-runtime|--pull]   company/ → Paperclip (agents, skills, instructions)
+#   devai-local preview-password new shared preview password (shown once, saved in $DEVAI_HOME/secrets)
+#   devai-local reset-password   new Console password when the old one is lost; ends every session
+#   devai-local update           rebuild the images after git pull and restart
+#   devai-local install          command in PATH + background job (Console requests, model catalog, cleanup)
+#   devai-local uninstall        remove the background job and the command (data untouched)
+#   devai-local remove [--yes]   delete DevAI completely: containers, company data, secrets, backups (the code stays)
+#   devai-local ops              one tick of the background job (the job runs them one after another)
+#
+# Data: Docker volumes (inside the Colima VM on macOS). Secrets: $DEVAI_HOME/secrets (0700). Default DEVAI_HOME: ~/DevAI.
+# Ports and the stack subnet: DEVAI_PORT, DEVAI_ADMIN_PORT, DEVAI_PREVIEW_PORTS, DEVAI_SUBNET in $DEVAI_HOME/config.env.
+# macOS: do not delete the Colima VM by hand; `devai-local remove` deletes everything DevAI created, nothing else.
+set -euo pipefail
+
+src="${BASH_SOURCE[0]}"
+while [ -L "$src" ]; do t="$(readlink "$src")"; case "$t" in /*) src="$t" ;; *) src="$(dirname "$src")/$t" ;; esac; done
+SELF="$(cd "$(dirname "$src")" && pwd)"
+REPO="$(cd "$SELF/.." && pwd)"
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+
+export DEVAI_HOME="${DEVAI_HOME:-$HOME/DevAI}"
+export DEVAI_SECRETS="$DEVAI_HOME/secrets"
+STATE="$DEVAI_HOME/state"
+BACKUPS="$DEVAI_HOME/backups"
+LOGS="$DEVAI_HOME/logs"
+CONFIG="$DEVAI_HOME/config.env"
+PROFILE="${DEVAI_PROFILE:-devai}"
+ADMIN_EMAIL="board@devai.local"
+VM_CPU="${DEVAI_VM_CPU:-4}" VM_MEM="${DEVAI_VM_MEMORY:-8}" VM_DISK="${DEVAI_VM_DISK:-60}"
+
+case "$(uname -s)" in
+  Darwin) PLATFORM=mac ;;
+  Linux) if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then PLATFORM=wsl; else PLATFORM=linux; fi ;;
+  *) echo "unsupported OS: $(uname -s) (macOS, Linux or WSL2)" >&2; exit 1 ;;
+esac
+if [ "$PLATFORM" = mac ]; then
+  export DOCKER_CONTEXT="colima-$PROFILE"
+  LABEL="local.devai.$PROFILE.ops"
+  JOB_FILE="$HOME/Library/LaunchAgents/$LABEL.plist"
+else
+  [ -z "${DEVAI_DOCKER_CONTEXT:-}" ] || export DOCKER_CONTEXT="$DEVAI_DOCKER_CONTEXT"
+  UNIT="devai-$PROFILE-ops"
+  JOB_FILE="$HOME/.config/systemd/user/$UNIT.service"
+fi
+
+# Console (user node, uid 1000) reads the backups folder bound from the host. On macOS the VM mount allows it; on Linux the
+# archives (they hold the stack secrets) are shared with Console through the user's private group, never with other users:
+# the folder and archives get that group and read access, and the Console container joins it (DEVAI_GID).
+BACKUP_GID=""
+if [ "$PLATFORM" != mac ] && [ "$(id -u)" != 0 ]; then
+  # The primary group from the user database: the job runs under `sg docker`, which changes the process group.
+  g="$(getent group "$(id -g "$(id -un)")" || true)"
+  [ "${g%%:*}" = "$(id -un)" ] && [ -z "${g##*:}" ] && BACKUP_GID="$(id -g "$(id -un)")"
+  unset g
+fi
+export DEVAI_GID="${BACKUP_GID:-1000}"
+share_backups() {
+  [ -n "$BACKUP_GID" ] || return 0
+  chgrp "$BACKUP_GID" "$BACKUPS" && chmod 750 "$BACKUPS"
+  find "$BACKUPS" -maxdepth 1 -name 'paperclip-*.tar.gz' -exec chgrp "$BACKUP_GID" {} + -exec chmod 640 {} + 2>/dev/null || true
+}
+
+say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
+warn() { printf '\033[33m!!\033[0m %s\n' "$*" >&2; }
+die() { printf '\033[31mxx\033[0m %s\n' "$*" >&2; exit 1; }
+dc() { docker compose -f "$SELF/docker-compose.yml" "$@"; }
+rand() { python3 -c "import secrets; print(secrets.token_urlsafe($1))"; }
+
+# Temporary directories and the lock are removed on any exit (archives and copies contain secrets).
+TMPS="" LOCK=""
+cleanup() {
+  local d
+  for d in $TMPS; do rm -rf "$d"; done
+  [ -z "$LOCK" ] || rm -rf "$LOCK"
+}
+trap cleanup EXIT
+newtmp() { mktemp -d "$DEVAI_HOME/.tmp.XXXXXX"; }
+
+# ---------- configuration ($DEVAI_HOME/config.env: plain KEY=value, not sourced) ----------
+cfg_get() { [ -f "$CONFIG" ] || return 0; sed -n "s/^$1=//p" "$CONFIG" | tail -1; }
+cfg_set() {
+  local tmp; tmp="$(mktemp "$DEVAI_HOME/.config.XXXXXX")"
+  { grep -v -E "^$1=" "$CONFIG" 2>/dev/null || true; printf '%s=%s\n' "$1" "$2"; } >"$tmp" && mv "$tmp" "$CONFIG"
+}
+load_config() {
+  DEVAI_TZ="$(cfg_get DEVAI_TZ)"; export DEVAI_TZ="${DEVAI_TZ:-UTC}"
+  DEVAI_BOARD_LANGUAGE="$(cfg_get DEVAI_BOARD_LANGUAGE)"; export DEVAI_BOARD_LANGUAGE="${DEVAI_BOARD_LANGUAGE:-English}"
+  # Optional: DEVAI_AUTO_BACKUP=0 turns the daily backup off, DEVAI_BACKUP_KEEP sets how many archives are kept.
+  local v
+  v="$(cfg_get DEVAI_AUTO_BACKUP)"; [ -z "$v" ] || export DEVAI_AUTO_BACKUP="$v"
+  v="$(cfg_get DEVAI_BACKUP_KEEP)"; [ -z "$v" ] || export DEVAI_BACKUP_KEEP="$v"
+  DEVAI_PORT="$(cfg_get DEVAI_PORT)"; export DEVAI_PORT="${DEVAI_PORT:-8420}"
+  DEVAI_ADMIN_PORT="$(cfg_get DEVAI_ADMIN_PORT)"; export DEVAI_ADMIN_PORT="${DEVAI_ADMIN_PORT:-8430}"
+  DEVAI_PREVIEW_PORTS="$(cfg_get DEVAI_PREVIEW_PORTS)"; export DEVAI_PREVIEW_PORTS="${DEVAI_PREVIEW_PORTS:-4101-4110}"
+  DEVAI_SUBNET="$(cfg_get DEVAI_SUBNET)"; export DEVAI_SUBNET="${DEVAI_SUBNET:-172.30.42.0/24}"
+  valid_port "$DEVAI_PORT" || die "DEVAI_PORT in $CONFIG: expected a port number 1024-65535"
+  valid_port "$DEVAI_ADMIN_PORT" || die "DEVAI_ADMIN_PORT in $CONFIG: expected a port number 1024-65535"
+  [ "$DEVAI_PORT" != "$DEVAI_ADMIN_PORT" ] || die "DEVAI_PORT and DEVAI_ADMIN_PORT in $CONFIG must differ"
+  local first="${DEVAI_PREVIEW_PORTS%-*}" last="${DEVAI_PREVIEW_PORTS#*-}"
+  { [[ "$DEVAI_PREVIEW_PORTS" == *-* ]] && valid_port "$first" && valid_port "$last" && [ "$first" -le "$last" ]; } \
+    || die "DEVAI_PREVIEW_PORTS in $CONFIG: expected a range like 4101-4110"
+  [[ "$DEVAI_SUBNET" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]] || die "DEVAI_SUBNET in $CONFIG: expected a network like 172.30.42.0/24"
+  CONSOLE_URL="http://localhost:$DEVAI_PORT"
+  ADMIN_URL="http://localhost:$DEVAI_ADMIN_PORT"
+}
+valid_port() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1024 ] && [ "$1" -le 65535 ]; }
+
+# ---------- ports on this machine ----------
+# A port counts as taken when something answers on it or it cannot be bound on 127.0.0.1.
+# `ports_py taken P...` prints the taken ones; `ports_py pick CONSOLE ADMIN FIRST-LAST` prints free ports, starting
+# from the given ones (the preview range moves as a whole block).
+ports_py() {
+  python3 -c '
+import socket, sys
+
+def taken(p):
+    with socket.socket() as s:
+        s.settimeout(0.3)
+        if s.connect_ex(("127.0.0.1", p)) == 0:
+            return True
+    with socket.socket() as s:
+        try:
+            s.bind(("127.0.0.1", p))
+        except OSError:
+            return True
+    return False
+
+mode, args = sys.argv[1], sys.argv[2:]
+if mode == "taken":
+    print(" ".join(a for a in args if taken(int(a))))
+else:
+    console, admin = int(args[0]), int(args[1])
+    first, last = (int(x) for x in args[2].split("-"))
+    size = last - first + 1
+    while taken(console):
+        console += 1
+    while admin == console or taken(admin):
+        admin += 1
+    while any(taken(p) or p in (console, admin) for p in range(first, first + size)):
+        first += size
+    print(console, admin, "%d-%d" % (first, first + size - 1))
+' "$@"
+}
+stack_running() { [ "$(docker inspect -f '{{.State.Running}}' devai-caddy 2>/dev/null)" = true ]; }
+
+# Before the stack starts its ports must be free; while it runs they are its own.
+check_ports() {
+  stack_running && return 0
+  local taken
+  # shellcheck disable=SC2046
+  taken="$(ports_py taken "$DEVAI_PORT" "$DEVAI_ADMIN_PORT" $(seq "${DEVAI_PREVIEW_PORTS%-*}" "${DEVAI_PREVIEW_PORTS#*-}"))"
+  [ -z "$taken" ] || die "port(s) $taken already in use by another program. Choose others in $CONFIG (DEVAI_PORT, DEVAI_ADMIN_PORT, DEVAI_PREVIEW_PORTS) and run the command again"
+}
+
+# First setup: when the default ports are taken and none are configured, free ones are chosen and saved.
+pick_ports() {
+  [ -z "$(cfg_get DEVAI_PORT)$(cfg_get DEVAI_ADMIN_PORT)$(cfg_get DEVAI_PREVIEW_PORTS)" ] || return 0
+  stack_running && return 0
+  local c a r
+  read -r c a r <<<"$(ports_py pick "$DEVAI_PORT" "$DEVAI_ADMIN_PORT" "$DEVAI_PREVIEW_PORTS")"
+  [ "$c $a $r" != "$DEVAI_PORT $DEVAI_ADMIN_PORT $DEVAI_PREVIEW_PORTS" ] || return 0
+  say "Default ports are taken; using Console $c, Paperclip panel $a, previews $r (saved in $CONFIG)"
+  cfg_set DEVAI_PORT "$c"; cfg_set DEVAI_ADMIN_PORT "$a"; cfg_set DEVAI_PREVIEW_PORTS "$r"
+  load_config
+}
+
+prepare_dirs() {
+  umask 077
+  mkdir -p "$DEVAI_HOME" "$DEVAI_SECRETS" "$STATE/company" "$BACKUPS" "$LOGS"
+  chmod 700 "$DEVAI_HOME" "$DEVAI_SECRETS"
+  share_backups
+  # Compose refuses to load the project while an env file is missing.
+  for f in secrets.env providers.env console.env; do [ -e "$DEVAI_SECRETS/$f" ] || : >"$DEVAI_SECRETS/$f"; done
+}
+
+need_tools() {
+  local miss="" t
+  local tools="docker jq python3"
+  [ "$PLATFORM" = mac ] && tools="colima $tools"
+  for t in $tools; do command -v "$t" >/dev/null || miss="$miss $t"; done
+  docker compose version >/dev/null 2>&1 || miss="$miss docker-compose"
+  docker buildx version >/dev/null 2>&1 || miss="$miss docker-buildx"
+  if [ -n "$miss" ]; then
+    case "$PLATFORM" in
+      mac) die "missing:$miss. Install: brew install colima docker docker-compose docker-buildx jq (see README for cliPluginsExtraDirs)" ;;
+      *) die "missing:$miss. Install Docker Engine with the compose and buildx plugins (docs.docker.com/engine/install), jq and python3" ;;
+    esac
+  fi
+  if [ "$PLATFORM" != mac ]; then
+    [ -d /run/systemd/system ] || die "systemd is not running$([ "$PLATFORM" = wsl ] && echo '; enable it in /etc/wsl.conf ([boot] systemd=true) and run wsl --shutdown')"
+    [ "$(id -u)" = 0 ] || command -v sudo >/dev/null || die "sudo is required to install the firewall"
+  fi
+}
+
+# ---------- container runtime ----------
+runtime_running() {
+  if [ "$PLATFORM" = mac ]; then colima status -p "$PROFILE" >/dev/null 2>&1; else docker info >/dev/null 2>&1; fi
+}
+
+# The firewall must run where Docker's bridge lives. Docker Desktop and rootless Docker keep it in a separate VM or
+# network namespace, out of reach of the host firewall, so the stack refuses to run there.
+check_engine() {
+  local os sec
+  os="$(docker info --format '{{.OperatingSystem}}' 2>/dev/null || true)"
+  sec="$(docker info --format '{{json .SecurityOptions}}' 2>/dev/null || true)"
+  case "$os" in *"Docker Desktop"*) die "Docker Desktop is not supported: the firewall cannot reach its VM. Use Docker Engine$([ "$PLATFORM" = wsl ] && echo ' installed inside the WSL distro')." ;; esac
+  case "$sec" in *rootless*) die "rootless Docker is not supported: the firewall cannot reach its network namespace" ;; esac
+}
+
+ensure_runtime() {
+  if [ "$PLATFORM" = mac ]; then ensure_vm; return; fi
+  docker info >/dev/null 2>&1 || die "Docker Engine is not reachable: sudo systemctl enable --now docker, and add yourself to the docker group"
+  check_engine
+}
+
+# Root shell on the Docker host: the Colima VM on macOS, this machine on Linux.
+root_sh() {
+  if [ "$PLATFORM" = mac ]; then colima ssh -p "$PROFILE" -- sudo sh -s
+  elif [ "$(id -u)" = 0 ]; then sh -s
+  else sudo sh -s; fi
+}
+root_try() { # non-interactive single command
+  if [ "$PLATFORM" = mac ]; then colima ssh -p "$PROFILE" -- sudo "$@"
+  elif [ "$(id -u)" = 0 ]; then "$@"
+  else sudo -n "$@"; fi
+}
+
+# Installs firewall.sh as a systemd unit ordered before docker.service (rules are in place before containers start
+# after a reboot) and applies it now.
+firewall_installer() {
+  cat <<EOF
+#!/bin/sh
+set -e
+cat > /usr/local/sbin/devai-firewall <<'DEVAI_FW'
+$(cat "$SELF/firewall.sh")
+DEVAI_FW
+chmod 755 /usr/local/sbin/devai-firewall
+cat > /etc/systemd/system/devai-firewall.service <<'DEVAI_UNIT'
+[Unit]
+Description=DevAI: stack containers reach only the internet
+Before=docker.service
+After=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/devai-firewall
+
+[Install]
+WantedBy=multi-user.target docker.service
+DEVAI_UNIT
+systemctl daemon-reload
+systemctl enable devai-firewall.service >/dev/null 2>&1
+/usr/local/sbin/devai-firewall
+EOF
+}
+
+firewall() { firewall_installer | root_sh; }
+firewall_ok() { root_try iptables -C DOCKER-USER -i br-devai -j DEVAI-EGRESS >/dev/null 2>&1; }
+
+offline_flag() { # on|off
+  if [ "$1" = on ]; then echo "touch /etc/devai-offline" | root_sh; else echo "rm -f /etc/devai-offline" | root_sh; fi
+}
+is_offline() {
+  if [ "$PLATFORM" = mac ]; then colima ssh -p "$PROFILE" -- test -f /etc/devai-offline 2>/dev/null; else [ -f /etc/devai-offline ]; fi
+}
+
+# macOS: the Colima VM root filesystem is rebuilt on start, so the firewall installer also goes into the profile's
+# provision section, which Colima runs on every VM start.
+write_provision() {
+  local cfg="$HOME/.colima/$PROFILE/colima.yaml"
+  [ -f "$cfg" ] || return 0
+  firewall_installer | python3 -c '
+import re, sys
+cfg, script = sys.argv[1], sys.stdin.read()
+block = "provision:\n  - mode: system\n    script: |\n" + "".join("      " + l + "\n" if l.strip() else "\n" for l in script.splitlines())
+s = open(cfg).read()
+new = re.sub(r"(?ms)^provision:.*?(?=^\S)", lambda m: block + "\n", s, count=1)
+if new != s:
+    open(cfg, "w").write(new)
+' "$cfg"
+}
+
+ensure_vm() {
+  local cfg="$HOME/.colima/$PROFILE/colima.yaml"
+  if [ -f "$cfg" ] && ! grep -qF "$BACKUPS" "$cfg"; then
+    # DEVAI_HOME has moved: the VM must see the new backups folder (and still nothing else from this Mac).
+    say "Pointing the VM \"$PROFILE\" at $BACKUPS"
+    colima stop "$PROFILE" >/dev/null 2>&1 || true
+    python3 -c '
+import json, re, sys
+cfg, path = sys.argv[1], sys.argv[2]
+s = open(cfg).read()
+block = "mounts:\n  - location: " + json.dumps(path) + "\n    writable: false\n\n"
+new, n = re.subn(r"(?ms)^mounts:.*?(?=^\S)", lambda m: block, s, count=1)
+open(cfg, "w").write(new if n else s + "\n" + block)
+' "$cfg" "$BACKUPS"
+  fi
+  if colima status -p "$PROFILE" >/dev/null 2>&1; then return 0; fi
+  if [ ! -f "$HOME/.colima/$PROFILE/colima.yaml" ]; then
+    say "Creating the Colima VM \"$PROFILE\" ($VM_CPU CPU, $VM_MEM GB memory, $VM_DISK GB disk). It sees only $BACKUPS from this Mac"
+    colima start "$PROFILE" --vm-type vz --cpu "$VM_CPU" --memory "$VM_MEM" --disk "$VM_DISK" \
+      --mount-type virtiofs --mount "$BACKUPS" >"$LOGS/colima.log" 2>&1 || { tail -5 "$LOGS/colima.log" >&2; die "the VM did not start"; }
+    write_provision
+  else
+    write_provision
+    say "Starting the VM \"$PROFILE\""
+    colima start "$PROFILE" >"$LOGS/colima.log" 2>&1 || { tail -5 "$LOGS/colima.log" >&2; die "the VM did not start"; }
+  fi
+}
+
+have_secrets() {
+  grep -q '^POSTGRES_PASSWORD=' "$DEVAI_SECRETS/secrets.env" 2>/dev/null && grep -q '^PAPERCLIP_BOARD_KEY=' "$DEVAI_SECRETS/console.env" 2>/dev/null
+}
+
+wait_healthy() { # container, seconds
+  local c="$1" t="${2:-300}" i=0 st
+  while [ $i -lt "$t" ]; do
+    st=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$c" 2>/dev/null || echo none)
+    [ "$st" = healthy ] && return 0
+    sleep 3; i=$((i + 3))
+  done
+  return 1
+}
+
+# Shared preview password: the bcrypt hash lives in the Caddy volume, the password itself only in $DEVAI_SECRETS.
+set_preview_password() { # [password]
+  local pw="${1:-}" hash
+  [ -n "$pw" ] || pw="$(rand 15)"
+  hash=$(dc run --rm --no-deps -T caddy caddy hash-password --plaintext "$pw" | tail -1)
+  [ -n "$hash" ] || die "could not hash the password"
+  printf 'basic_auth {\n\tboard %s\n}\n' "$hash" | dc run --rm --no-deps -T --entrypoint sh caddy -c 'cat > /etc/caddy/auth/preview-auth.caddy'
+  (umask 077; printf '%s\n' "$pw" >"$DEVAI_SECRETS/preview-password")
+  echo "$pw"
+}
+
+ensure_preview_auth() {
+  dc run --rm --no-deps -T --entrypoint sh caddy -c 'test -s /etc/caddy/auth/preview-auth.caddy' 2>/dev/null && return 0
+  say "Creating the preview password (user board, password in $DEVAI_SECRETS/preview-password)"
+  set_preview_password >/dev/null
+}
+
+open_url() {
+  [ "${DEVAI_NO_OPEN:-}" = 1 ] && return 0
+  case "$PLATFORM" in
+    mac) if [ -n "${DEVAI_BROWSER:-}" ]; then open -a "$DEVAI_BROWSER" "$1"; else open "$1"; fi ;;
+    wsl) if command -v wslview >/dev/null; then wslview "$1"; else explorer.exe "$1" || true; fi ;;
+    linux) if command -v xdg-open >/dev/null; then xdg-open "$1" >/dev/null 2>&1 & else echo "Open $1"; fi ;;
+  esac
+}
+
+ensure_base_image() {
+  local base; base=$(sed -n 's/^ *BASE: *//p' "$SELF/docker-compose.yml")
+  docker image inspect "$base" >/dev/null 2>&1 && return 0
+  say "Building the Paperclip base image ($base): once, 5-10 minutes"
+  docker build -q -t "$base" "$REPO/docker/paperclip" >/dev/null
+}
+
+# Claude agents keep their memory here; Console mounts it as a volume subpath, which must exist.
+agent_dirs() {
+  dc run --rm --no-deps -T -u root --entrypoint sh paperclip -c '
+    mkdir -p /paperclip/.agent-home/.claude/projects /paperclip/.claude/projects
+    chown 1000:1000 /paperclip /paperclip/.claude /paperclip/.claude/projects
+    chown 1100:1000 /paperclip/.agent-home /paperclip/.agent-home/.claude /paperclip/.agent-home/.claude/projects'
+}
+
+cmd_up() {
+  need_tools; prepare_dirs
+  have_secrets || die "not set up yet: run devai-local setup (or devai-local restore <archive>)"
+  ensure_runtime
+  firewall >/dev/null || die "the firewall was not applied; containers not started"
+  ensure_base_image
+  ensure_preview_auth
+  check_ports
+  say "Starting containers"
+  dc up -d --quiet-pull --remove-orphans 2>&1 | grep -vE '^\s*$' | sed 's/^/   /' || true
+  say "Waiting for Console (the first Paperclip start takes up to a few minutes)"
+  wait_healthy devai-paperclip 400 || die "Paperclip did not start: devai-local logs paperclip"
+  wait_healthy devai-console 120 || die "Console did not start: devai-local logs console"
+  [ -s "$STATE/last-catalog" ] || cmd_catalog || true
+  if is_offline; then warn "offline mode: containers have no internet, agents cannot work. Leave it: devai-local online"; fi
+  [ -f "$JOB_FILE" ] || [ -n "${IN_SETUP:-}" ] || warn "the background job is not installed, so Console cannot save model keys or make backups: devai-local install"
+  say "Console: $CONSOLE_URL"
+  [ "${1:-}" = --no-open ] || open_url "$CONSOLE_URL"
+}
+
+cmd_down() {
+  runtime_running || { say "Already stopped"; return 0; }
+  say "Stopping containers"
+  dc stop 2>&1 | sed 's/^/   /' || true
+  if [ "$PLATFORM" = mac ]; then
+    say "Stopping the VM"
+    colima stop "$PROFILE" >/dev/null
+  fi
+  say "Stopped. Data is kept; start again with devai-local"
+}
+
+cmd_status() {
+  if ! runtime_running; then
+    if [ "$PLATFORM" = mac ]; then echo "VM \"$PROFILE\": stopped"; else echo "Docker: not running"; fi
+    return 0
+  fi
+  [ "$PLATFORM" = mac ] && echo "VM \"$PROFILE\": running"
+  if firewall_ok; then echo "firewall: on$(is_offline && echo ' (offline: no internet)' || true)"
+  elif [ "$PLATFORM" != mac ] && [ "$(id -u)" != 0 ] && ! sudo -n true 2>/dev/null; then echo "firewall: unknown (needs sudo to check)"
+  else warn "firewall: NOT applied, run devai-local up"; fi
+  dc ps --format 'table {{.Service}}\t{{.Status}}'
+  local last; last=$(ls -1t "$BACKUPS"/paperclip-*.tar.gz 2>/dev/null | head -1 || true)
+  echo "last backup: ${last:-none}"
+  [ -f "$JOB_FILE" ] && echo "background job: installed" || echo "background job: not installed (devai-local install)"
+  echo "Console: $CONSOLE_URL · Paperclip panel: $ADMIN_URL"
+}
+
+# ---------- first run ----------
+ask() { # prompt default → answer (default when there is no terminal)
+  local a=""
+  if [ -t 0 ]; then read -r -p "$1 [$2]: " a; fi
+  echo "${a:-$2}"
+}
+ask_secret() { # prompt → value or empty
+  local a=""
+  if [ -t 0 ]; then read -r -s -p "$1: " a; echo >&2; fi
+  echo "$a"
+}
+# New Console password: DEVAI_CONSOLE_PASSWORD, or asked twice in the terminal.
+new_password() {
+  local pw="${DEVAI_CONSOLE_PASSWORD:-}" pw2
+  if [ -z "$pw" ]; then
+    [ -t 0 ] || die "no terminal: pass the Console password in DEVAI_CONSOLE_PASSWORD"
+    while :; do
+      pw="$(ask_secret "Console password (12+ characters)")"
+      [ ${#pw} -ge 12 ] || { warn "too short"; continue; }
+      pw2="$(ask_secret "Repeat")"
+      [ "$pw" = "$pw2" ] && break
+      warn "passwords differ"
+    done
+  fi
+  [ ${#pw} -ge 12 ] || die "the Console password must be at least 12 characters long"
+  printf '%s' "$pw"
+}
+
+host_tz() {
+  local z=""
+  [ -L /etc/localtime ] && z="$(readlink /etc/localtime | sed -n 's|.*zoneinfo/||p')"
+  echo "${z:-UTC}"
+}
+
+cmd_setup() {
+  need_tools; prepare_dirs
+  [ -s "$CONFIG" ] || : >"$CONFIG"
+  local pw hash out key cid
+
+  say "Configuration (saved in $CONFIG)"
+  [ -n "$(cfg_get DEVAI_TZ)" ] || cfg_set DEVAI_TZ "$(ask "Time zone" "$(host_tz)")"
+  [ -n "$(cfg_get DEVAI_BOARD_LANGUAGE)" ] || cfg_set DEVAI_BOARD_LANGUAGE "$(ask "Language the agents use with you" "English")"
+  load_config
+
+  if ! grep -q '^CONSOLE_PASSWORD_HASH=' "$DEVAI_SECRETS/console.env"; then
+    pw="$(new_password)" || exit 1
+  fi
+
+  # Models, subscriptions and GitHub are connected in Console after setup. For unattended installs the two
+  # company secrets can also come from the environment.
+  local claude="${DEVAI_CLAUDE_TOKEN:-}" github="${DEVAI_GITHUB_TOKEN:-}"
+
+  ensure_runtime
+  pick_ports
+  if ! grep -q '^POSTGRES_PASSWORD=' "$DEVAI_SECRETS/secrets.env"; then
+    docker volume inspect devai_pgdata >/dev/null 2>&1 \
+      && die "a database volume exists but $DEVAI_SECRETS/secrets.env is empty: restore a backup instead (devai-local restore)"
+    say "Generating stack secrets"
+    local dbpw; dbpw="$(rand 24)"
+    (umask 077; cat >"$DEVAI_SECRETS/secrets.env" <<EOF
+POSTGRES_PASSWORD=$dbpw
+DATABASE_URL=postgres://paperclip:$dbpw@db:5432/paperclip
+BETTER_AUTH_SECRET=$(rand 48)
+PAPERCLIP_AGENT_JWT_SECRET=$(rand 48)
+PAPERCLIP_TOOL_ACTION_SIGNING_SECRET=$(rand 48)
+EOF
+    )
+  fi
+  [ -s "$DEVAI_SECRETS/paperclip-admin" ] || (umask 077; printf '%s\n%s\n' "$ADMIN_EMAIL" "$(rand 18)" >"$DEVAI_SECRETS/paperclip-admin")
+
+  firewall >/dev/null || die "the firewall was not applied"
+  say "Building images (first time: several minutes)"
+  ensure_base_image
+  dc build --quiet
+
+  if [ -n "${pw:-}" ]; then
+    hash="$(printf '%s' "$pw" | docker run --rm -i --network none devai/console-local:latest node server/dist/hash-password.js)"
+    [ -n "$hash" ] || die "could not hash the Console password"
+    unset pw
+  fi
+
+  # Sign-up is open only on the first run, while Caddy is not running yet, so nothing else can reach it.
+  local signup=true
+  [ -s "$STATE/bootstrap-done" ] || { signup=false; say "Starting Paperclip with sign-up open for the admin account"; }
+  agent_dirs
+  DEVAI_SIGN_UP_DISABLED=$signup dc up -d --quiet-pull db paperclip 2>&1 | sed 's/^/   /' || true
+  wait_healthy devai-paperclip 400 || die "Paperclip did not start: devai-local logs paperclip"
+  dc exec -T db psql -U paperclip -d paperclip -qc "ALTER ROLE paperclip SET idle_in_transaction_session_timeout = '2min'" >/dev/null
+
+  say "Creating the admin account, board key and company"
+  out="$(python3 - "$REPO/company/company.json" "$DEVAI_SECRETS/paperclip-admin" "$claude" "$github" <<'PY' | dc exec -T paperclip node --input-type=module -e "$(cat "$SELF/bootstrap.mjs")"
+import json, sys
+spec = json.load(open(sys.argv[1]))
+email, password = open(sys.argv[2]).read().split("\n")[:2]
+secrets = []
+if sys.argv[3]: secrets.append({"key": "claude_oauth_token", "name": "Claude subscription token", "value": sys.argv[3]})
+if sys.argv[4]: secrets.append({"key": "github_token", "name": "GitHub token", "value": sys.argv[4]})
+company = {k: spec["company"][k] for k in ("name", "description") if k in spec["company"]}
+print(json.dumps({"email": email, "password": password, "company": company, "secrets": secrets}))
+PY
+)" || die "bootstrap failed: devai-local logs paperclip"
+  unset claude github
+  key="$(jq -r '.boardKey' <<<"$out")"; cid="$(jq -r '.companyId' <<<"$out")"
+  [ -n "$key" ] && [ "$key" != null ] || die "bootstrap returned no board key"
+  (umask 077; printf '%s' "$key" >"$DEVAI_SECRETS/board-api-key")
+  [ -n "${hash:-}" ] || hash="$(console_secret CONSOLE_PASSWORD_HASH)"
+  # Single quotes: compose does not expand variables inside them (the password hash contains "$").
+  (umask 077; printf "PAPERCLIP_BOARD_KEY='%s'\nCONSOLE_PASSWORD_HASH='%s'\n" "$key" "$hash" >"$DEVAI_SECRETS/console.env")
+  echo "$cid" >"$STATE/bootstrap-done"
+
+  IN_SETUP=1 cmd_up --no-open
+  say "Creating agents, skills and instructions from company/"
+  cmd_sync
+  say "Installing the background job (Console requests, backups, model list)"
+  cmd_install
+  say "Done. Open $CONSOLE_URL, sign in with your Console password and follow \"Get started\""
+  echo "   The stock Paperclip panel ($ADMIN_URL) is optional; its credentials are in $DEVAI_SECRETS/paperclip-admin"
+  open_url "$CONSOLE_URL"
+}
+
+# ---------- backup ----------
+cmd_backup() {
+  need_tools; prepare_dirs
+  runtime_running || die "the stack is not running"
+  local name tmp out f
+  name="paperclip-$(date +%Y%m%d_%H%M%S)"
+  tmp="$(newtmp)"; TMPS="$TMPS $tmp"
+  say "Backup: database"
+  dc exec -T db pg_dump -U paperclip -d paperclip --format=custom >"$tmp/db.dump"
+  for f in secrets.env providers.env board-api-key paperclip-admin; do
+    [ ! -f "$DEVAI_SECRETS/$f" ] || cp "$DEVAI_SECRETS/$f" "$tmp/$f"
+  done
+  [ ! -f "$CONFIG" ] || cp "$CONFIG" "$tmp/config.env"
+  console_secret CONSOLE_PASSWORD_HASH >"$tmp/console-password-hash"
+  mkdir -p "$tmp/company-state"
+  cp "$STATE/company/".*.json "$tmp/company-state/" 2>/dev/null || true
+  say "Backup: agent data"
+  dc exec -T -u root paperclip tar -C / --exclude='node_modules' --exclude='paperclip/instances/default/data/backups' \
+    --exclude='paperclip/.npm' --exclude='paperclip/.cache' --exclude='paperclip/.agent-home/.npm' --exclude='paperclip/.agent-home/.cache' \
+    -czf - paperclip >"$tmp/paperclip-data.tar.gz"
+  say "Backup: Console"
+  dc exec -T console tar -C / --transform 's,^data,console,' -czf - data >"$tmp/console-data.tar.gz"
+  out="$BACKUPS/$name.tar.gz"
+  (umask 077; tar -C "$tmp" -czf "$out.part" . && mv "$out.part" "$out")
+  share_backups
+  say "Done: $out ($(du -h "$out" | cut -f1))"
+  prune_backups
+}
+
+# Only the newest backups are kept (DEVAI_BACKUP_KEEP, 14 by default; 0 keeps all).
+prune_backups() {
+  local keep="${DEVAI_BACKUP_KEEP:-14}" f
+  [ "$keep" -gt 0 ] 2>/dev/null || return 0
+  { ls -1t "$BACKUPS"/paperclip-*.tar.gz 2>/dev/null || true; } | tail -n +$((keep + 1)) | while IFS= read -r f; do rm -f "$f"; done
+}
+
+console_secret() { # NAME → value from console.env
+  sed -n "s/^$1='\\(.*\\)'\$/\\1/p" "$DEVAI_SECRETS/console.env"
+}
+
+# ---------- lost Console password ----------
+# The new hash replaces both the one from setup and one changed in Console; every session ends.
+cmd_reset_password() {
+  need_tools; prepare_dirs
+  have_secrets || die "not set up yet: run devai-local setup"
+  local pw hash key
+  pw="$(new_password)" || exit 1
+  ensure_runtime
+  hash="$(printf '%s' "$pw" | dc run --rm --no-deps -T console node --disable-warning=ExperimentalWarning server/dist/reset-password.js | tail -1)"
+  unset pw
+  case "$hash" in 'scrypt$'*) ;; *) die "the password was not changed (see the error above)" ;; esac
+  key="$(console_secret PAPERCLIP_BOARD_KEY)"
+  (umask 077; printf "PAPERCLIP_BOARD_KEY='%s'\nCONSOLE_PASSWORD_HASH='%s'\n" "$key" "$hash" >"$DEVAI_SECRETS/console.env")
+  if [ "$(docker inspect -f '{{.State.Running}}' devai-console 2>/dev/null)" = true ]; then
+    dc up -d --no-deps --force-recreate console 2>&1 | sed 's/^/   /' || true
+  fi
+  say "Console password replaced and every session ended. Sign in at $CONSOLE_URL"
+}
+
+# ---------- restore ----------
+cmd_restore() {
+  local archive="" offline=0 yes=0 a f ok
+  for a in "$@"; do
+    case "$a" in --offline) offline=1 ;; --yes) yes=1 ;; -*) die "unknown option $a" ;; *) archive="$a" ;; esac
+  done
+  [ -n "$archive" ] && [ -f "$archive" ] || die "usage: devai-local restore <archive.tar.gz> [--offline] [--yes]"
+  need_tools; prepare_dirs
+  local tmp; tmp="$(newtmp)"; TMPS="$TMPS $tmp"
+  say "Unpacking $(basename "$archive")"
+  tar -xzf "$archive" -C "$tmp"
+  for f in db.dump paperclip-data.tar.gz secrets.env board-api-key console-password-hash; do
+    [ -s "$tmp/$f" ] || die "$f is missing: this is not a DevAI backup"
+  done
+  if [ "$yes" != 1 ]; then
+    read -r -p "Local DevAI data on this machine will be REPLACED by the archive. Continue? [yes/N] " ok
+    [ "$ok" = yes ] || die "cancelled"
+  fi
+
+  ensure_runtime
+  if [ "$offline" = 1 ]; then offline_flag on; else offline_flag off; fi
+  firewall >/dev/null || die "the firewall was not applied"
+
+  say "Secrets → $DEVAI_SECRETS"
+  (
+    umask 077
+    install -m 600 "$tmp/secrets.env" "$DEVAI_SECRETS/secrets.env"
+    if [ -s "$tmp/providers.env" ]; then install -m 600 "$tmp/providers.env" "$DEVAI_SECRETS/providers.env"; fi
+    [ ! -s "$tmp/paperclip-admin" ] || install -m 600 "$tmp/paperclip-admin" "$DEVAI_SECRETS/paperclip-admin"
+    [ ! -s "$tmp/config.env" ] || [ -s "$CONFIG" ] || install -m 600 "$tmp/config.env" "$CONFIG"
+    tr -d '\n' <"$tmp/board-api-key" >"$DEVAI_SECRETS/board-api-key"
+    printf "PAPERCLIP_BOARD_KEY='%s'\nCONSOLE_PASSWORD_HASH='%s'\n" \
+      "$(tr -d '\n' <"$tmp/board-api-key")" "$(tr -d '\n' <"$tmp/console-password-hash")" >"$DEVAI_SECRETS/console.env"
+  )
+  load_config
+  rm -f "$STATE/company/".*.json
+  cp "$tmp/company-state/".*.json "$STATE/company/" 2>/dev/null || true
+  echo restored >"$STATE/bootstrap-done"
+
+  say "Building images (first time: several minutes)"
+  ensure_base_image
+  dc build --quiet
+
+  say "Stopping the stack and clearing old data"
+  dc down --remove-orphans >/dev/null 2>&1 || true
+  for f in pgdata paperclip-data console-data console-triggers console-catalog console-previews; do
+    docker volume rm -f "devai_$f" >/dev/null 2>&1 || true
+  done
+  rm -f "$STATE/last-catalog"
+
+  say "Agent data (without caches and Paperclip's internal dumps)"
+  dc run --rm --no-deps -T -u root --entrypoint sh paperclip -c '
+    set -e
+    tar -C / -xzf - --exclude="paperclip/.cache" --exclude="paperclip/.npm" --exclude="paperclip/.agent-home/.cache" \
+      --exclude="paperclip/.agent-home/.npm" --exclude="paperclip/instances/default/data/backups"' <"$tmp/paperclip-data.tar.gz"
+  agent_dirs
+
+  say "Database"
+  dc up -d db >/dev/null 2>&1
+  wait_healthy devai-db 120 || die "Postgres did not start"
+  dc exec -T db pg_restore -U paperclip -d paperclip --clean --if-exists --no-owner <"$tmp/db.dump" 2>"$LOGS/pg_restore.log" || true
+  local n; n=$(dc exec -T db psql -U paperclip -d paperclip -tAc "select count(*) from agents" | tr -d '[:space:]')
+  [ "${n:-0}" -gt 0 ] 2>/dev/null || die "the database was not restored (agents: ${n:-?}), see $LOGS/pg_restore.log"
+  dc exec -T db psql -U paperclip -d paperclip -qc "ALTER ROLE paperclip SET idle_in_transaction_session_timeout = '2min'" >/dev/null
+  echo "   agents in the database: $n"
+
+  say "Console"
+  if [ -s "$tmp/console-data.tar.gz" ]; then
+    dc run --rm --no-deps -T -u root --entrypoint sh console -c 'tar -xzf - -C /data --strip-components=1' <"$tmp/console-data.tar.gz"
+  fi
+  # Console runs as node (1000). Preview routes are not restored: Console writes them on the first preview.
+  dc run --rm --no-deps -T -u root --entrypoint sh console -c '
+    mkdir -p /triggers/state && rm -f /previews/*.caddy && chown -R 1000:1000 /data /triggers /catalog /previews'
+
+  ensure_preview_auth
+  say "Starting"
+  cmd_up --no-open
+  [ "$offline" != 1 ] || warn "The copy runs WITHOUT internet (--offline): agents cannot call models or external services."
+  open_url "$CONSOLE_URL"
+}
+
+cmd_online() {
+  runtime_running || die "the stack is not running"
+  offline_flag off; firewall >/dev/null
+  say "Internet is open for the containers again (this machine and the local network stay closed)"
+}
+
+# ---------- company/ sync ----------
+cmd_sync() {
+  runtime_running || die "the stack is not running"
+  [ -s "$DEVAI_SECRETS/board-api-key" ] || die "no board key: run devai-local setup"
+  PAPERCLIP_API="$ADMIN_URL/api" PAPERCLIP_BOARD_KEY_FILE="$DEVAI_SECRETS/board-api-key" SYNC_STATE_DIR="$STATE/company" \
+    python3 "$REPO/company/sync.py" "$@"
+}
+
+cmd_update() {
+  need_tools; prepare_dirs
+  ensure_runtime
+  say "Rebuilding images"
+  docker build -q -t "$(sed -n 's/^ *BASE: *//p' "$SELF/docker-compose.yml")" "$REPO/docker/paperclip" >/dev/null
+  dc build --quiet
+  cmd_up --no-open
+}
+
+# ---------- background job (launchd on macOS, systemd user timer on Linux/WSL) ----------
+# The command is linked into PATH, but a devai-local of another checkout is left alone.
+link_cli() {
+  local l="$1/devai-local"
+  if [ -e "$l" ] || [ -L "$l" ]; then
+    [ "$(readlink "$l")" = "$SELF/devai-local" ] && return 0
+    warn "$l belongs to another checkout: left as is, the job runs from $SELF"
+    return 1
+  fi
+  ln -s "$SELF/devai-local" "$l"
+}
+
+cmd_install() {
+  prepare_dirs
+  local bin
+  if [ "$PLATFORM" = mac ]; then bin=/opt/homebrew/bin; [ -w "$bin" ] || bin=/usr/local/bin
+  else bin="$HOME/.local/bin"; mkdir -p "$bin"; fi
+  local linked=1; link_cli "$bin" || linked=0
+  if [ "$PLATFORM" = mac ]; then
+    mkdir -p "$(dirname "$JOB_FILE")"
+    cat >"$JOB_FILE" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key><array><string>/bin/bash</string><string>$SELF/devai-local</string><string>ops-loop</string></array>
+  <key>EnvironmentVariables</key><dict>
+    <key>DEVAI_HOME</key><string>$DEVAI_HOME</string>
+    <key>DEVAI_PROFILE</key><string>$PROFILE</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>AbandonProcessGroup</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>$LOGS/ops.log</string>
+  <key>StandardErrorPath</key><string>$LOGS/ops.log</string>
+</dict>
+</plist>
+EOF
+    launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+    launchctl bootstrap "gui/$(id -u)" "$JOB_FILE"
+  else
+    local run sg; mkdir -p "$(dirname "$JOB_FILE")"
+    run="/bin/bash \"$SELF/devai-local\" ops-loop"
+    # The user service manager keeps the groups it started with: after \`usermod -aG docker\` it cannot reach Docker
+    # until a reboot (lingering keeps it running across logins). sg takes the docker group from /etc/group instead.
+    sg="$(command -v sg || true)"
+    if [ "$(id -u)" != 0 ] && [ -n "$sg" ] && grep -qx docker <<<"$(id -nG "$(id -un)" | tr ' ' '\n')"; then
+      run="$sg docker -c \"exec /bin/bash '$SELF/devai-local' ops-loop\""
+    fi
+    cat >"$JOB_FILE" <<EOF
+[Unit]
+Description=DevAI background job ($PROFILE)
+
+[Service]
+Type=simple
+Environment="DEVAI_HOME=$DEVAI_HOME"
+Environment="DEVAI_PROFILE=$PROFILE"
+ExecStart=$run
+Restart=always
+RestartSec=30
+StandardOutput=append:$LOGS/ops.log
+StandardError=append:$LOGS/ops.log
+
+[Install]
+WantedBy=default.target
+EOF
+    systemctl --user daemon-reload
+    systemctl --user enable "$UNIT.service" >/dev/null
+    systemctl --user restart "$UNIT.service"
+    # Without lingering, user services stop when the last session ends.
+    loginctl enable-linger "$(id -un)" 2>/dev/null || warn "could not enable lingering: the job runs only while you are logged in"
+  fi
+  if [ "$linked" = 1 ]; then
+    case ":$PATH:" in *":$bin:"*) ;; *) warn "$bin is not in PATH" ;; esac
+    say "Done: the devai-local command in $bin and the background job (log $LOGS/ops.log)"
+  else
+    say "Done: the background job (log $LOGS/ops.log)"
+  fi
+}
+
+# Everything setup created, and nothing else: the background job, the stack with its data volumes and images, the
+# firewall (Linux; on macOS it lives in the VM), the VM with its data disk (macOS) and $DEVAI_HOME with secrets and backups.
+cmd_remove() {
+  if [ "${1:-}" != --yes ]; then
+    warn "This deletes DevAI completely: all company data (issues, agents, projects, artifacts), the secrets and the backups in $DEVAI_HOME. The code in $(dirname "$SELF") stays."
+    local answer; read -r -p 'Type "delete" to continue: ' answer
+    [ "$answer" = delete ] || die "nothing was deleted"
+  fi
+  cmd_uninstall >/dev/null
+  if [ "$PLATFORM" = mac ]; then
+    if grep -qx "$PROFILE" <<<"$(colima list 2>/dev/null | awk 'NR > 1 { print $1 }')"; then
+      say "Deleting the VM $PROFILE with its data disk"
+      colima delete -p "$PROFILE" --data -f >/dev/null 2>&1 || colima delete -p "$PROFILE" -f >/dev/null
+    fi
+  else
+    if docker info >/dev/null 2>&1; then
+      say "Deleting the containers, their data and images"
+      dc down -v --rmi all --remove-orphans >/dev/null 2>&1 || true
+      local img; for img in $(docker images -q devai/paperclip | sort -u); do docker image rm -f "$img" >/dev/null 2>&1 || true; done
+    fi
+    say "Removing the firewall"
+    root_sh <<'EOF' || warn "the firewall was not removed: run this again with sudo rights"
+systemctl disable --now devai-firewall.service >/dev/null 2>&1 || true
+rm -f /etc/systemd/system/devai-firewall.service /usr/local/sbin/devai-firewall /etc/devai-offline
+systemctl daemon-reload
+iptables -D DOCKER-USER -i br-devai -j DEVAI-EGRESS 2>/dev/null || true
+iptables -D INPUT -i br-devai -j DEVAI-INPUT 2>/dev/null || true
+for c in DEVAI-EGRESS DEVAI-INPUT; do iptables -F "$c" 2>/dev/null && iptables -X "$c" 2>/dev/null || true; done
+if command -v ip6tables >/dev/null 2>&1; then
+  ip6tables -D FORWARD -i br-devai -j DEVAI-EGRESS6 2>/dev/null || true
+  ip6tables -D INPUT -i br-devai -j DEVAI-EGRESS6 2>/dev/null || true
+  ip6tables -F DEVAI-EGRESS6 2>/dev/null && ip6tables -X DEVAI-EGRESS6 2>/dev/null || true
+fi
+EOF
+  fi
+  rm -rf "$DEVAI_HOME"
+  say "DevAI is removed. To remove the code too, delete $(dirname "$SELF")."
+}
+
+cmd_uninstall() {
+  local l
+  # Only a command link pointing to this checkout is removed.
+  for l in /opt/homebrew/bin/devai-local /usr/local/bin/devai-local "$HOME/.local/bin/devai-local"; do
+    [ -L "$l" ] && [ "$(readlink "$l")" = "$SELF/devai-local" ] && rm -f "$l"
+  done
+  if [ "$PLATFORM" = mac ]; then
+    launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+    rm -f "$JOB_FILE"
+  else
+    systemctl --user disable --now "$UNIT.service" >/dev/null 2>&1 || true
+    rm -f "$JOB_FILE"
+    systemctl --user daemon-reload 2>/dev/null || true
+  fi
+  say "Background job and command removed. Data untouched."
+}
+
+# One tick: Console requests (backup button, model keys, previews...), keep the Mac awake, a backup and the model
+# catalog once a day, cleanup once a week. Exits at once when the stack is not running.
+# The background job: one tick after another. launchd and systemd count a job's interval from the end of its run,
+# which would leave Console requests waiting up to a minute; they only restart this loop if it ever exits.
+cmd_ops_loop() {
+  local t
+  while :; do
+    t=$(date +%s)
+    /bin/bash "$SELF/devai-local" ops || true
+    # A tick that ended at once (stack stopped, another tick running) waits before the next try.
+    [ $(( $(date +%s) - t )) -ge 20 ] || sleep 30
+  done
+}
+
+cmd_ops() {
+  local begun; begun=$(date +%s)
+  if ! runtime_running; then
+    # A stopped VM (macOS) is normal; on Linux a refused Docker socket is a setup problem worth a line in the log.
+    [ "$PLATFORM" = mac ] || ! grep -qi "permission denied" <<<"$(docker info 2>&1)" || echo "$(date '+%F %T') cannot reach Docker: permission denied (run: devai-local install)" >&2
+    exit 0
+  fi
+  [ "$(docker inspect -f '{{.State.Running}}' devai-console 2>/dev/null)" = true ] || exit 0
+  local lock="$STATE/ops.lock"
+  if ! mkdir "$lock" 2>/dev/null; then
+    # A lock older than 30 minutes is left by a crashed tick.
+    [ -n "$(find "$lock" -maxdepth 0 -mmin +30 2>/dev/null)" ] && rm -rf "$lock" && mkdir "$lock" || exit 0
+  fi
+  LOCK="$lock"
+  find "$DEVAI_HOME" -maxdepth 1 -name '.tmp.*' -mmin +720 -exec rm -rf {} + 2>/dev/null || true
+
+  # macOS: do not sleep while the stack runs (closing the lid still sleeps).
+  if [ "$PLATFORM" = mac ] && [ "${DEVAI_KEEP_AWAKE:-1}" = 1 ]; then /usr/bin/caffeinate -i -t 90 >/dev/null 2>&1 & fi
+
+  ops_triggers
+  local now lc lw; now=$(date +%s)
+  lc=$(cat "$STATE/last-catalog" 2>/dev/null || echo 0)
+  [ $((now - lc)) -gt 86400 ] && { cmd_catalog >/dev/null 2>&1 || true; }
+  # A daily backup unless DEVAI_AUTO_BACKUP=0 (config.env): the newest archive older than a day starts a new one.
+  if [ "${DEVAI_AUTO_BACKUP:-1}" = 1 ]; then
+    local newest; newest=$(ls -1t "$BACKUPS"/paperclip-*.tar.gz 2>/dev/null | head -1 || true)
+    if [ -z "$newest" ] || [ -n "$(find "$newest" -mmin +1440 2>/dev/null)" ]; then
+      local t; t="$(newtmp)"; TMPS="$TMPS $t"; OPS_RESULTS="$t/results"; : >"$OPS_RESULTS"
+      if cmd_backup >>"$LOGS/backup.log" 2>&1; then note backup-auto true "daily backup done"; else note backup-auto false "daily backup failed, see $LOGS/backup.log"; fi
+      ops_publish_results
+    fi
+  fi
+  lw=$(cat "$STATE/last-cleanup" 2>/dev/null || echo 0)
+  [ $((now - lw)) -gt $((7 * 86400)) ] && { ops_cleanup >>"$LOGS/cleanup.log" 2>&1 || true; }
+  # Requests from Console are picked up within a few seconds: poll for about a minute, then ops-loop starts the next tick.
+  while [ $(( $(date +%s) - begun )) -lt 55 ]; do
+    sleep 3
+    # Not `| grep -q`: with pipefail an early grep exit fails the pipe and a request would wait for the next tick.
+    if grep -qvx state <<<"$(docker exec devai-console ls /triggers 2>/dev/null || true)"; then ops_triggers
+    elif [ -f "$STATE/chatgpt-login" ] || [ -f "$STATE/claude-login" ]; then
+      [ ! -f "$STATE/chatgpt-login" ] || chatgpt_state
+      [ ! -f "$STATE/claude-login" ] || claude_state
+      ops_publish_results
+    fi
+  done
+  return 0
+}
+
+# ChatGPT subscription for Codex agents (experimental). The sign-in runs inside the Paperclip container as the server
+# user, with a clean environment, and lands in the shared Codex home /paperclip/.codex that every Codex agent's home
+# links to (agents get access to it for each run, see as-agent). Console shows the link and the one-time code from its output.
+# $STATE/chatgpt-login marks a sign-in in progress.
+CODEX_LOGIN_LOG=/paperclip/.codex/device-login.log
+CODEX_LOGIN_PID=/paperclip/.codex/device-login.pid
+
+codex_home() {
+  dc exec -T -u node paperclip env -i HOME=/paperclip CODEX_HOME=/paperclip/.codex PATH=/usr/local/bin:/usr/bin:/bin "$@"
+}
+
+chatgpt_login_start() {
+  chatgpt_login_stop
+  dc exec -d -T -u node paperclip env -i HOME=/paperclip CODEX_HOME=/paperclip/.codex PATH=/usr/local/bin:/usr/bin:/bin \
+    sh -c "echo \$\$ > $CODEX_LOGIN_PID; exec codex login --device-auth > $CODEX_LOGIN_LOG 2>&1" >/dev/null 2>&1 || return 1
+  date +%s >"$STATE/chatgpt-login"
+}
+
+chatgpt_login_stop() {
+  codex_home sh -c "[ -f $CODEX_LOGIN_PID ] && kill \$(cat $CODEX_LOGIN_PID) 2>/dev/null; rm -f $CODEX_LOGIN_PID $CODEX_LOGIN_LOG" >/dev/null 2>&1 || true
+  rm -f "$STATE/chatgpt-login"
+}
+
+# Writes /triggers/state/chatgpt.json: whether Codex is signed in and, during a sign-in, the link and code to show.
+chatgpt_state() {
+  local connected=false login=null out url code started
+  codex_home codex login status >/dev/null 2>&1 && connected=true
+  if [ -f "$STATE/chatgpt-login" ]; then
+    started=$(cat "$STATE/chatgpt-login" 2>/dev/null || echo 0)
+    out=$(codex_home sh -c "cat $CODEX_LOGIN_LOG 2>/dev/null; [ -f $CODEX_LOGIN_PID ] && kill -0 \$(cat $CODEX_LOGIN_PID) 2>/dev/null && echo __RUNNING__" 2>/dev/null | sed $'s/\x1b\\[[0-9;]*m//g' || true)
+    url=$(grep -oE 'https://[^ ]+' <<<"$out" | head -1 || true)
+    code=$(grep -oE '\b[A-Z0-9]{4,5}-[A-Z0-9]{4,6}\b' <<<"$out" | head -1 || true)
+    if [ "$connected" = true ]; then
+      chatgpt_login_stop; note chatgpt-login true "ChatGPT connected"
+    elif ! grep -q __RUNNING__ <<<"$out" || [ $(( $(date +%s) - started )) -gt 960 ]; then
+      chatgpt_login_stop
+      login=$(jq -cn '{status:"failed",message:"The sign-in was not completed. Start it again and enter the code within 15 minutes."}')
+      note chatgpt-login false "ChatGPT sign-in was not completed"
+    else
+      login=$(jq -cn --arg u "$url" --arg c "$code" --argjson s "$started" '{status:"waiting",url:(if $u=="" then null else $u end),code:(if $c=="" then null else $c end),expiresAt:(($s+900)|todate)}')
+    fi
+  fi
+  jq -cn --argjson c "$connected" --argjson l "$login" '{connected:$c,login:$l,at:(now|todate)}' | dc exec -T console sh -c 'cat > /triggers/state/chatgpt.json'
+}
+
+# Claude subscription sign-in from Console. `claude setup-token` runs inside the Paperclip container as the server user, in
+# a terminal (script) whose input is a pipe: Console shows the sign-in link, the board pastes the code Claude shows, and
+# the long-lived token the command prints goes to Console, which stores it as the company secret. The folder is closed
+# to agents and removed after the sign-in. $STATE/claude-login marks a sign-in in progress.
+CLAUDE_LOGIN=/paperclip/.claude-login
+
+claude_login_start() {
+  claude_login_stop; rm -f "$STATE/claude-failed"
+  dc exec -T -u node paperclip sh -c "mkdir -m 700 $CLAUDE_LOGIN $CLAUDE_LOGIN/home && mkfifo -m 600 $CLAUDE_LOGIN/in" >/dev/null 2>&1 || return 1
+  # The pipe stays open for writing (sleep) so the command waits for the code instead of reading end-of-input.
+  dc exec -d -T -u node paperclip sh -c "cd $CLAUDE_LOGIN && echo \$\$ > pid && { sleep 960 > in & } && exec env -i HOME=$CLAUDE_LOGIN/home PATH=/usr/local/bin:/usr/bin:/bin TERM=xterm-256color script -qfec 'stty cols 400 rows 50; claude setup-token' log < in" >/dev/null 2>&1 || return 1
+  date +%s >"$STATE/claude-login"
+  rm -f "$STATE/claude-code-sent"
+}
+
+claude_login_stop() {
+  dc exec -T -u node paperclip sh -c "[ -f $CLAUDE_LOGIN/pid ] && kill \$(cat $CLAUDE_LOGIN/pid) 2>/dev/null; rm -rf $CLAUDE_LOGIN" >/dev/null 2>&1 || true
+  rm -f "$STATE/claude-login" "$STATE/claude-code-sent" "$STATE/claude-code-bad"
+}
+
+claude_login_code() { # code
+  rm -f "$STATE/claude-code-bad"
+  if ! { [[ "$1" =~ ^[A-Za-z0-9#_-]+$ ]] && [ "${#1}" -ge 10 ] && [ "${#1}" -le 600 ]; }; then
+    echo "This does not look like the code Claude shows: copy it again, whole." >"$STATE/claude-code-bad"; return 1
+  fi
+  # The code first, Enter a moment later: sent together, Claude Code takes them as one pasted text and keeps waiting.
+  if ! dc exec -T -u node paperclip timeout 10 sh -c '{ printf "%s" "$1"; sleep 1; printf "\r"; } > '"$CLAUDE_LOGIN/in" sh "$1" >/dev/null 2>&1; then
+    echo "The code could not be passed to the sign-in. Start the sign-in again." >"$STATE/claude-code-bad"; return 1
+  fi
+  date +%s >"$STATE/claude-code-sent"
+}
+
+# Claude Code draws a terminal screen (cursor moves, redraws), not plain lines. This replays the recorded output on a
+# small virtual screen and reports what is on it now: the sign-in link, the token, an error line, the last line.
+# shellcheck disable=SC2016
+CLAUDE_SCREEN_JS='
+const fs = require("fs");
+let s = ""; try { s = fs.readFileSync(process.argv[1], "utf8"); } catch {}
+const rows = [[]]; let r = 0, c = 0;
+const line = (n) => { while (rows.length <= n) rows.push([]); return rows[n]; };
+for (let i = 0; i < s.length; i++) {
+  const ch = s[i];
+  if (ch === "\x1b") {
+    const nx = s[i + 1];
+    if (nx === "[") {
+      let j = i + 2; while (j < s.length && !/[@-~]/.test(s[j])) j++;
+      const ps = s.slice(i + 2, j).replace(/[?>=<]/g, "").split(";").map((x) => parseInt(x, 10));
+      const n = Number.isFinite(ps[0]) && ps[0] > 0 ? ps[0] : 1;
+      switch (s[j]) {
+        case "A": r = Math.max(0, r - n); break;
+        case "B": r += n; break;
+        case "C": c += n; break;
+        case "D": c = Math.max(0, c - n); break;
+        case "G": c = n - 1; break;
+        case "H": case "f": r = n - 1; c = (Number.isFinite(ps[1]) && ps[1] > 0 ? ps[1] : 1) - 1; break;
+        case "J": if (ps[0] === 2 || ps[0] === 3) { rows.length = 0; rows.push([]); } else { line(r).length = c; rows.length = r + 1; } break;
+        case "K": if (ps[0] === 2) line(r).length = 0; else if (ps[0] === 1) line(r).fill(" ", 0, c); else line(r).length = Math.min(line(r).length, c); break;
+      }
+      i = j;
+    } else if (nx === "]") {
+      let j = i + 2; while (j < s.length && s[j] !== "\x07" && !(s[j] === "\x1b" && s[j + 1] === "\\")) j++;
+      i = s[j] === "\x07" ? j : j + 1;
+    } else i += nx === "(" || nx === ")" ? 2 : 1;
+  } else if (ch === "\r") c = 0;
+  else if (ch === "\n") r++;
+  else if (ch === "\b") c = Math.max(0, c - 1);
+  else if (ch >= " ") { const l = line(r); while (l.length < c) l.push(" "); l[c++] = ch; }
+}
+const lines = rows.map((l) => l.join("").trimEnd());
+const text = lines.join("\n");
+const url = (s.replace(/\x1b\[[0-9;?>]*[A-Za-z]/g, "").match(/https:\/\/claude\.(com|ai)\/[A-Za-z0-9\/_-]*oauth\/authorize\?[A-Za-z0-9%._~&=:\/+-]+/) || [""])[0];
+const token = /created successfully|OAuth token/i.test(text) ? (text.match(/sk-ant-oat[0-9]+-[A-Za-z0-9_-]{20,}/) || [""])[0] : "";
+const error = (lines.find((l) => /OAuth error|Request failed|invalid|expired|denied/i.test(l)) || "").trim();
+const last = (lines.filter((l) => l.trim()).pop() || "").trim().replace(/sk-ant-\S+/g, "sk-ant-…").slice(0, 200);
+console.log(JSON.stringify({ url, token, error, last }));
+'
+
+# Writes /triggers/state/claude.json (the sign-in link or why it failed) and hands a received token to Console.
+claude_state() {
+  local login=null out screen url token error last started sent running
+  if [ -f "$STATE/claude-login" ]; then
+    started=$(cat "$STATE/claude-login" 2>/dev/null || echo 0)
+    sent=$(cat "$STATE/claude-code-sent" 2>/dev/null || true)
+    out=$(dc exec -T -u node paperclip sh -c "node -e \"\$1\" $CLAUDE_LOGIN/log; [ -f $CLAUDE_LOGIN/pid ] && kill -0 \$(cat $CLAUDE_LOGIN/pid) 2>/dev/null && echo __RUNNING__" sh "$CLAUDE_SCREEN_JS" 2>/dev/null || true)
+    screen=$(head -1 <<<"$out"); running=$(grep -c __RUNNING__ <<<"$out" || true)
+    url=$(jq -r '.url // empty' <<<"$screen" 2>/dev/null || true)
+    token=$(jq -r '.token // empty' <<<"$screen" 2>/dev/null || true)
+    error=$(jq -r '.error // empty' <<<"$screen" 2>/dev/null || true)
+    last=$(jq -r '.last // empty' <<<"$screen" 2>/dev/null || true)
+    if [ -n "$token" ]; then
+      printf '%s' "$token" | dc exec -T console sh -c 'umask 077; cat > /triggers/state/claude-token.part && mv /triggers/state/claude-token.part /triggers/state/claude-token'
+      claude_login_stop; rm -f "$STATE/claude-failed"; note claude-login true "Claude token received"
+    elif [ -n "$sent" ] && [ -n "$error" ]; then
+      claude_login_stop
+      echo "Claude did not accept the code (${error:0:120}). Start again and paste the code right after signing in." >"$STATE/claude-failed"
+      note claude-login false "Claude did not accept the code"
+    elif [ -n "$sent" ] && [ $(( $(date +%s) - sent )) -gt 120 ]; then
+      claude_login_stop
+      echo "Claude did not answer within 2 minutes${last:+ (it shows: ${last:0:120})}. Start the sign-in again." >"$STATE/claude-failed"
+      note claude-login false "Claude did not answer the code"
+    elif [ "$running" = 0 ] || [ $(( $(date +%s) - started )) -gt 960 ]; then
+      claude_login_stop
+      echo "The sign-in was not completed. Start it again and paste the code within 15 minutes." >"$STATE/claude-failed"
+      note claude-login false "Claude sign-in was not completed"
+    else
+      local st=waiting; [ -n "$sent" ] && st=checking; [ -n "$url" ] || st=starting
+      login=$(jq -cn --arg s "$st" --arg u "$url" --argjson t "$started" --arg m "$(cat "$STATE/claude-code-bad" 2>/dev/null || true)" \
+        '{status:$s,url:(if $u=="" then null else $u end),expiresAt:(($t+900)|todate)} + (if $m=="" then {} else {message:$m} end)')
+    fi
+  fi
+  # A failure stays visible until the next attempt or a cancel.
+  if [ "$login" = null ] && [ -f "$STATE/claude-failed" ]; then
+    login=$(jq -cn --arg m "$(cat "$STATE/claude-failed")" '{status:"failed",message:$m}')
+  fi
+  jq -cn --argjson l "$login" '{login:$l,at:(now|todate)}' | dc exec -T console sh -c 'cat > /triggers/state/claude.json'
+}
+
+adapter_models() { # adapter-package levels-function
+  dc exec -T -u node paperclip sh -c "cd /app && node --import ./server/node_modules/tsx/dist/loader.mjs --no-warnings --input-type=module -e '
+const m = await import(\"/app/packages/adapters/$1/src/index.ts\");
+console.log(JSON.stringify(m.models.map((x) => ({ id: x.id, name: x.label, levels: m.$2(x.id) }))));
+'"
+}
+
+cmd_catalog() {
+  local tmp; tmp="$(newtmp)"; TMPS="$TMPS $tmp"
+  dc exec -T -u node paperclip sh -c 'opencode models --verbose 2>/dev/null' >"$tmp/oc" || true
+  # Claude and Codex models with their reasoning levels, from Paperclip's own adapters (loaded the way its server loads them).
+  adapter_models claude-local claudeLocalReasoningEffortsForModel >"$tmp/cl" 2>/dev/null || echo "[]" >"$tmp/cl"
+  adapter_models codex-local codexLocalReasoningEffortsForModel >"$tmp/cx" 2>/dev/null || echo "[]" >"$tmp/cx"
+  if python3 "$SELF/model-catalog.py" "$tmp/oc" "$tmp/cl" "$tmp/cx" >"$tmp/models.json"; then
+    dc exec -T console sh -c 'cat > /catalog/models.json.tmp && mv /catalog/models.json.tmp /catalog/models.json' <"$tmp/models.json"
+    date +%s >"$STATE/last-catalog"
+    return 0
+  fi
+  return 1
+}
+
+note() { # action ok message
+  jq -cn --arg a "$1" --argjson ok "$2" --arg m "$3" '{file:"-",action:$a,ok:$ok,message:$m,at:(now|todate)}' >>"$OPS_RESULTS"
+  echo "$(date '+%F %T') $1 ok=$2 $3"
+}
+
+unset_provider() { # name
+  local f="$DEVAI_SECRETS/providers.env" tmp
+  [ -f "$f" ] || return 0
+  tmp="$(mktemp "$DEVAI_SECRETS/.providers.XXXXXX")"
+  { grep -v -E "^$1=" "$f" || true; } >"$tmp" && mv "$tmp" "$f" && chmod 600 "$f"
+}
+
+# Single quotes keep the value literal for Compose (no $ interpolation); values with ' are refused by the caller.
+set_provider() { # name value
+  local f="$DEVAI_SECRETS/providers.env" tmp
+  tmp="$(mktemp "$DEVAI_SECRETS/.providers.XXXXXX")"
+  { grep -v -E "^$1=" "$f" 2>/dev/null || true; printf "%s='%s'\n" "$1" "$2"; } >"$tmp" && mv "$tmp" "$f" && chmod 600 "$f"
+}
+
+# A hung Paperclip (health check failing for ~3 minutes: 5 failures 30 s apart) is restarted, at most once every
+# 15 minutes; Console notifies the board (action paperclip-autoheal).
+ops_autoheal() {
+  [ "$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' devai-paperclip 2>/dev/null)" = unhealthy ] || return 0
+  local now last; now=$(date +%s); last=$(cat "$STATE/last-autoheal" 2>/dev/null || echo 0)
+  [ $((now - last)) -gt 900 ] || return 0
+  echo "$now" >"$STATE/last-autoheal"
+  if dc restart paperclip >/dev/null 2>&1; then
+    note paperclip-autoheal true "Paperclip did not respond for ~3 minutes and was restarted; running agent runs resume on their own"
+  else
+    note paperclip-autoheal false "Paperclip does not respond and the restart failed: devai-local logs paperclip"
+  fi
+}
+
+ops_triggers() {
+  local files; files=$(dc exec -T console sh -c 'cd /triggers && ls -1 2>/dev/null' | grep -vE '^(state)$' || true)
+  local t; t="$(newtmp)"; TMPS="$TMPS $t"; OPS_RESULTS="$t/results"; : >"$OPS_RESULTS"
+  local reload=0 restart=0 catalog=0 f body action name value pw code
+  for f in $files; do
+    case "$f" in
+      backup-now)
+        dc exec -T console rm -f /triggers/backup-now
+        if cmd_backup >>"$LOGS/backup.log" 2>&1; then note backup-now true "backup done"; else note backup-now false "backup failed, see $LOGS/backup.log"; fi ;;
+      models-now)
+        dc exec -T console rm -f /triggers/models-now
+        if cmd_catalog >/dev/null 2>&1; then note models-now true "model catalog updated"; else note models-now false "model catalog not updated"; fi ;;
+      *.json)
+        body=$(dc exec -T console cat "/triggers/$f" 2>/dev/null || true)
+        dc exec -T console rm -f "/triggers/$f" # at once: a key request carries the value
+        action=$(jq -r '.action // empty' <<<"$body" 2>/dev/null || true)
+        case "$action" in
+          caddy-reload) reload=1 ;;
+          paperclip-restart) restart=1 ;;
+          provider-key)
+            name=$(jq -r '.name // empty' <<<"$body"); value=$(jq -r '.value // empty' <<<"$body")
+            if [[ ! "$name" =~ ^[A-Z][A-Z0-9_]*_(API_KEY|ACCESS_KEY)$ ]]; then
+              note "$action" false "invalid key name"
+            elif [ "$(jq -r '.remove // false' <<<"$body")" = true ]; then
+              unset_provider "$name"
+              [ "$name" != GEMINI_API_KEY ] || unset_provider GOOGLE_GENERATIVE_AI_API_KEY
+              restart=1; catalog=1; note "$action" true "$name removed, Paperclip is being recreated"
+            elif [ -z "$value" ] || [[ "$value" == *$'\n'* ]] || [[ "$value" == *"'"* ]]; then
+              note "$action" false "invalid value"
+            else
+              set_provider "$name" "$value"
+              [ "$name" != GEMINI_API_KEY ] || set_provider GOOGLE_GENERATIVE_AI_API_KEY "$value"
+              restart=1; catalog=1; note "$action" true "$name saved, Paperclip is being recreated"
+            fi
+            unset value ;;
+          claude-login)
+            if claude_login_start; then note "$action" true "Claude sign-in started"; else note "$action" false "Claude sign-in did not start"; fi ;;
+          claude-code)
+            code=$(jq -r '.code // empty' <<<"$body")
+            if claude_login_code "$code"; then note "$action" true "code sent to Claude"; else note "$action" false "the code was not accepted"; fi
+            unset code ;;
+          claude-cancel) claude_login_stop; rm -f "$STATE/claude-failed"; claude_state; note "$action" true "Claude sign-in cancelled" ;;
+          chatgpt-login)
+            if chatgpt_login_start; then note "$action" true "ChatGPT sign-in started"; else note "$action" false "ChatGPT sign-in did not start"; fi ;;
+          chatgpt-cancel) chatgpt_login_stop; chatgpt_state; note "$action" true "ChatGPT sign-in cancelled" ;;
+          chatgpt-logout)
+            chatgpt_login_stop
+            if codex_home codex logout >/dev/null 2>&1; then note "$action" true "ChatGPT disconnected"; else note "$action" false "ChatGPT was not disconnected"; fi
+            chatgpt_state ;;
+          preview-password)
+            pw=$(jq -r '.password // empty' <<<"$body")
+            if [ ${#pw} -lt 10 ] || [[ "$pw" == *$'\n'* ]]; then note "$action" false "the password is shorter than 10 characters"
+            elif set_preview_password "$pw" >/dev/null; then reload=1; note "$action" true "preview password changed (user board)"
+            else note "$action" false "could not change the password"; fi
+            unset pw ;;
+          *) note "${action:-?}" false "action not allowed" ;;
+        esac
+        unset body ;;
+    esac
+  done
+  if [ "$reload" = 1 ]; then
+    if dc exec -T caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1; then
+      note caddy-reload true "preview routes updated"
+    else
+      note caddy-reload false "Caddy did not reload the routes"
+    fi
+  fi
+  if [ "$restart" = 1 ]; then
+    if dc up -d --force-recreate paperclip >/dev/null 2>&1; then note paperclip-restart true "Paperclip recreated"; else note paperclip-restart false "Paperclip not recreated"; fi
+    # A new or removed model key changes the list of models agents can use.
+    if [ "$catalog" = 1 ] && wait_healthy devai-paperclip 300 >/dev/null 2>&1; then
+      if cmd_catalog >/dev/null 2>&1; then note models-now true "model list updated"; else note models-now false "model list not updated"; fi
+    fi
+  else
+    ops_autoheal
+  fi
+  # State for Console: model key names (never values) and the last 50 results.
+  local names prev state
+  names=$({ grep -oE '^[A-Z][A-Z0-9_]*_(API_KEY|ACCESS_KEY)' "$DEVAI_SECRETS/providers.env" 2>/dev/null || true; } | sort -u | jq -Rsc 'split("\n")|map(select(length>0))')
+  state=$(jq -cn --argjson n "${names:-[]}" --arg t "$(date -r "$DEVAI_SECRETS/providers.env" +%Y-%m-%dT%H:%M:%S%z 2>/dev/null || true)" '{names:$n,updatedAt:(if $t=="" then null else $t end)}')
+  printf '%s' "$state" | dc exec -T console sh -c 'cat > /triggers/state/providers.json'
+  chatgpt_state
+  claude_state
+  # Heartbeat: Console warns the board when the background job stops running.
+  jq -cn '{at:(now|todate)}' | dc exec -T console sh -c 'cat > /triggers/state/host.json'
+  ops_publish_results
+}
+
+ops_publish_results() {
+  local prev
+  [ -s "${OPS_RESULTS:-}" ] || return 0
+  prev=$(dc exec -T console cat /triggers/state/results.json 2>/dev/null || echo '[]')
+  jq -sc --argjson prev "${prev:-[]}" '(. | reverse) + $prev | .[:50]' "$OPS_RESULTS" | dc exec -T console sh -c 'cat > /triggers/state/results.json'
+}
+
+ops_cleanup() {
+  local active; active=$(dc exec -T db psql -U paperclip -d paperclip -tAc "select count(*) from heartbeat_runs where status in ('running','queued')" | tr -d '[:space:]')
+  [ "$active" = 0 ] || { echo "$(date '+%F %T') cleanup skipped: $active run(s) active"; return 0; }
+  dc exec -T -u root paperclip sh -s <"$SELF/cleanup-inside.sh"
+  docker image prune -f >/dev/null; docker builder prune -f >/dev/null
+  date +%s >"$STATE/last-cleanup"
+  echo "$(date '+%F %T') cleanup done"
+}
+
+load_config
+cmd="${1:-up}"; [ $# -gt 0 ] && shift
+case "$cmd" in
+  setup) cmd_setup ;;
+  up|start) cmd_up "$@" ;;
+  open) open_url "$CONSOLE_URL" ;;
+  down|stop) cmd_down ;;
+  status) cmd_status ;;
+  logs) runtime_running || die "the stack is not running"; dc logs -f --tail=200 "$@" ;;
+  backup) cmd_backup ;;
+  restore) cmd_restore "$@" ;;
+  online) cmd_online ;;
+  sync) cmd_sync "$@" ;;
+  reset-password) cmd_reset_password ;;
+  preview-password)
+    runtime_running || die "the stack is not running"
+    pw=$(set_preview_password "${1:-}")
+    dc exec -T caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
+    echo "Previews: user board, password $pw (saved in $DEVAI_SECRETS/preview-password)" ;;
+  update) cmd_update ;;
+  install) cmd_install ;;
+  uninstall) cmd_uninstall ;;
+  remove) cmd_remove "$@" ;;
+  ops) cmd_ops ;;
+  ops-loop) cmd_ops_loop ;;
+  catalog) cmd_catalog && echo ok ;;
+  provision) write_provision ;;
+  help|-h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0" ;;
+  *) die "unknown command: $cmd (devai-local help)" ;;
+esac; exit # on the same line: bash then reads nothing more of this file, which `git pull` may change during a tick
